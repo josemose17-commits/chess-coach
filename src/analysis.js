@@ -24,6 +24,7 @@ export function winChance(v) {
 }
 export function formatScore(v) {
   if (isMate(v)) return (v > 0 ? '' : '-') + '#' + mateIn(v);
+  if (Math.abs(v) < 5) return '0.0';
   return (v > 0 ? '+' : '') + (v / 100).toFixed(1);
 }
 

@@ -4,8 +4,8 @@
 import { Chess } from 'chess.js';
 import { uciMove, lineSan, numbered, isMate, mateIn, formatScore } from './analysis.js';
 
-const NAME = { p: 'pawn', n: 'knight', b: 'bishop', r: 'rook', q: 'queen', k: 'king' };
-const VALUE = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 100 };
+export const NAME = { p: 'pawn', n: 'knight', b: 'bishop', r: 'rook', q: 'queen', k: 'king' };
+export const VALUE = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 100 };
 const other = (c) => (c === 'w' ? 'b' : 'w');
 const piecesOf = (board, color) => board.board().flat().filter((p) => p && p.color === color);
 const material = (board, color) =>
@@ -15,37 +15,36 @@ const the = (p, sq) => `${NAME[p.type]} on ${sq}`;
 
 export const MOTIFS = {
   'mate-allowed': { label: 'Walking into checkmate', train: 'tactics',
+    why: 'Checkmate ends the game whatever else you have, so one missed check cancels out everything you did well before it.',
     habit: 'Before every move, look at the checks your opponent will have afterwards. If a check leaves your king with no squares, deal with that first.' },
   'mate-missed': { label: 'Missing a forced checkmate', train: 'tactics',
+    why: 'A forced mate leaves your opponent no choice. Every other winning move gives them more turns in which you can still go wrong.',
     habit: 'When the enemy king is short of squares, list every check you have and follow each one to the end before settling for a quieter move.' },
   'hung-piece': { label: 'Leaving pieces undefended', train: 'tactics',
+    why: 'A lost piece is rarely won back: every later exchange makes the missing piece count for more.',
     habit: 'After choosing a move, do a one-second safety scan: which of my pieces are attacked, and is each one defended as many times as it is attacked?' },
   'missed-capture': { label: 'Not taking free material', train: 'tactics',
+    why: 'Your opponents do blunder. If you do not take what is offered, you have to win the same game a second time.',
     habit: 'At the start of each turn, scan for enemy pieces that are undefended or attacked by something cheaper. Free material comes first.' },
   'tactic-allowed': { label: 'Allowing tactics (forks, pins, forcing lines)', train: 'tactics',
+    why: 'A forcing move takes away your choice. Once the fork or pin is on the board, there is often no good reply left, so it has to be seen one move earlier.',
     habit: 'Ask “what are their checks, captures and threats after my move?” Pieces on the same line or a knight-hop apart are a warning sign.' },
   'tactic-missed': { label: 'Missing your own tactics', train: 'tactics',
+    why: 'Most games below master level are decided by tactics. Each missed one is a won game that carries on level.',
     habit: 'Look at checks, captures and threats for yourself first. Calculate the forcing line to the end of the captures before judging it.' },
   'opening-principle': { label: 'Breaking opening principles', train: 'openings',
+    why: 'Slow opening moves cost nothing you can see at once. The bill comes when the centre opens and your pieces are still at home.',
     habit: 'In the first ten moves: fight for the centre, develop a new piece each move, castle, and only then start operations.' },
   'king-safety': { label: 'Loosening your own king', train: 'middlegame',
+    why: 'Pawns cannot move back. A square weakened next to your king stays weak for the rest of the game.',
     habit: 'Treat the pawns in front of your king as a wall. Move them only when you can name the concrete reason.' },
   'endgame-technique': { label: 'Endgame technique', train: 'endgame',
+    why: 'With few pieces left there is no time to repair anything: a single lost move often turns a win into a draw, or a draw into a loss.',
     habit: 'In endgames the king is a fighting piece and passed pawns must be pushed. Activate the king first, then count tempi.' },
   positional: { label: 'Quiet positional decisions', train: 'middlegame',
+    why: 'No single quiet move loses the game, but several in a row leave you with worse pieces, and that is when tactics start working against you.',
     habit: 'When nothing is forcing, improve your worst-placed piece and compare your move with the opponent’s best reply before playing it.' },
 };
-
-function play(fen, ucis, max = 10) {
-  const board = new Chess(fen);
-  const moves = [];
-  for (const uci of (ucis || []).slice(0, max)) {
-    const m = uciMove(board, uci);
-    if (!m) break;
-    moves.push(m);
-  }
-  return { board, moves };
-}
 
 // Material change for `color` along an engine line, measured where the captures stop.
 export function materialSwing(fen, ucis, color, horizon = 6) {
@@ -123,6 +122,76 @@ function discovered(before, after, move) {
   return found;
 }
 
+// Squares a piece attacks, ignoring whose turn it is.
+export function reach(board, square) {
+  const piece = board.get(square);
+  if (!piece) return [];
+  const f0 = square.charCodeAt(0) - 97, r0 = Number(square[1]) - 1, out = [];
+  const at = (f, r) => (f >= 0 && f < 8 && r >= 0 && r < 8 ? String.fromCharCode(97 + f) + (r + 1) : null);
+  const straight = [[1, 0], [-1, 0], [0, 1], [0, -1]], diagonal = [[1, 1], [1, -1], [-1, 1], [-1, -1]];
+  const jumps = { n: [[1, 2], [2, 1], [-1, 2], [-2, 1], [1, -2], [2, -1], [-1, -2], [-2, -1]], k: [...straight, ...diagonal],
+    p: piece.color === 'w' ? [[1, 1], [-1, 1]] : [[1, -1], [-1, -1]] }[piece.type];
+  if (jumps) for (const [f, r] of jumps) { const s = at(f0 + f, r0 + r); if (s && board.get(s)?.color !== piece.color) out.push(s); }
+  else for (const [f, r] of { b: diagonal, r: straight, q: [...straight, ...diagonal] }[piece.type]) {
+    for (let k = 1; k < 8; k++) {
+      const s = at(f0 + f * k, r0 + r * k);
+      if (!s) break;
+      const hit = board.get(s);
+      if (hit?.color !== piece.color) out.push(s);
+      if (hit) break;
+    }
+  }
+  return out;
+}
+
+// What a quiet move changes: pressure, support, outposts, opened lines, a better square.
+function quietFacts(before, after, m) {
+  const me = m.color, enemy = other(me), out = [];
+  if (m.piece === 'k') {
+    // King and passed pawns: clearing, guarding or blocking the road to promotion.
+    const path = (p) => { const s = [], d = p.color === 'w' ? 1 : -1; for (let r = Number(p.square[1]) + d; r >= 1 && r <= 8; r += d) s.push(p.square[0] + r); return s; };
+    const runners = (color) => piecesOf(after, color).filter((p) => p.type === 'p' && passed(after, p.square, color)).map((p) => ({ p, path: path(p) }));
+    const cleared = runners(me).find((x) => x.path.includes(m.from) && !x.path.includes(m.to));
+    if (cleared) out.push(`clears the way for the ${the(cleared.p, cleared.p.square)}`);
+    const guards = runners(me).map((x) => ({ ...x, held: x.path.filter((s) => after.attackers(s, me).includes(m.to)) })).find((x) => x.held.length);
+    if (guards) out.push(`guards ${list(guards.held)} on the pawn’s road to promotion`);
+    const blocked = runners(enemy).find((x) => x.path.includes(m.to));
+    if (blocked) out.push(`stands in front of the ${the(blocked.p, blocked.p.square)} and stops it`);
+    const foe = piecesOf(after, enemy).find((p) => p.type === 'k').square;
+    const df = Math.abs(foe.charCodeAt(0) - m.to.charCodeAt(0)), dr = Math.abs(Number(foe[1]) - Number(m.to[1]));
+    if (after.board().flat().every((p) => !p || 'kp'.includes(p.type)) && ((df === 0 && dr === 2) || (dr === 0 && df === 2))) out.push('takes the opposition: the kings face each other and the other side has to give way');
+  }
+  const was = reach(before, m.from), now = reach(after, m.to);
+  const already = threats(after, m.to).map((t) => t.square);
+  const pressed = now.map((s) => ({ s, p: after.get(s) })).filter((x) => x.p && x.p.type !== 'k' && !was.includes(x.s) && !already.includes(x.s))
+    .sort((a, b) => VALUE[b.p.type] - VALUE[a.p.type])[0];
+  if (pressed) {
+    const a = after.attackers(pressed.s, me).length, d = after.attackers(pressed.s, enemy).length;
+    const times = (n) => (n === 0 ? 'not defended' : n === 1 ? 'defended once' : n === 2 ? 'defended twice' : `defended ${n} times`);
+    out.push(`${a > 1 ? 'adds an attacker to' : 'puts pressure on'} the ${the(pressed.p, pressed.s)} (attacked ${a === 1 ? 'once' : a === 2 ? 'twice' : a + ' times'}, ${times(d)})`);
+  }
+  const file = m.to.charCodeAt(0), rank = Number(m.to[1]), fwd = me === 'w' ? 1 : -1;
+  if (m.piece === 'n' && (me === 'w' ? rank >= 4 : rank <= 5) && after.attackers(m.to, me).some((s) => after.get(s).type === 'p')
+    && !piecesOf(after, enemy).some((p) => p.type === 'p' && Math.abs(p.square.charCodeAt(0) - file) === 1 && (Number(p.square[1]) - rank) * fwd > 0)) out.push(`settles the knight on ${m.to}, protected by a pawn and safe from enemy pawns for good`);
+  const opened = piecesOf(after, me).filter((p) => 'bqr'.includes(p.type) && p.square !== m.to)
+    .map((p) => ({ p, gain: reach(after, p.square).length - reach(before, p.square).length })).sort((a, b) => b.gain - a.gain)[0];
+  if (opened && opened.gain >= 3) out.push(`opens lines for the ${the(opened.p, opened.p.square)}`);
+  const home = me === 'w' ? '1' : '8';
+  const rooks = (b) => piecesOf(b, me).filter((p) => p.type === 'r' && p.square[1] === home).map((p) => p.square).sort();
+  const linked = (b) => { const r = rooks(b); return r.length === 2 && b.attackers(r[1], me).includes(r[0]); };
+  if (linked(after) && !linked(before)) out.push('connects the rooks');
+  const guarded = piecesOf(after, me).filter((p) => p.type !== 'k' && p.square !== m.to && after.attackers(p.square, enemy).length
+    && after.attackers(p.square, me).includes(m.to) && !before.attackers(p.square, me).includes(m.from))
+    .sort((a, b) => VALUE[b.type] - VALUE[a.type])[0];
+  if (guarded) out.push(`gives the ${the(guarded, guarded.square)} extra protection`);
+  if ('nbrq'.includes(m.piece) && now.length - was.length >= 3) out.push(`gives the ${NAME[m.piece]} a wider view: ${now.length} squares from ${m.to} instead of ${was.length} from ${m.from}`);
+  if (m.piece === 'p') {
+    const denied = reach(after, m.to).filter((s) => !after.get(s) && piecesOf(after, enemy).some((p) => 'nbrq'.includes(p.type) && reach(after, p.square).includes(s)));
+    if (denied.length) out.push(`takes ${list(denied)} away from the enemy pieces`);
+  }
+  return out;
+}
+
 const HOME = { w: ['b1', 'g1', 'c1', 'f1'], b: ['b8', 'g8', 'c8', 'f8'] };
 const undeveloped = (board, color) => HOME[color].filter((sq) => { const p = board.get(sq); return p && p.color === color && 'nb'.includes(p.type); }).length;
 
@@ -155,7 +224,7 @@ export function describeMove(fen, uci) {
     : `skewers the ${NAME[line.front.type]}: when it moves, the ${the(line.back, line.back.square)} falls`);
   for (const d of disc.filter((d) => d.target.type !== 'k').slice(0, 1)) facts.push(`uncovers an attack from the ${the(d.attacker, d.from)} on the ${the(d.target, d.target.square)}`);
   if (m.piece !== 'k' && before.attackers(m.from, enemy).length && !after.attackers(m.to, enemy).length && !m.captured) facts.push(`moves the ${NAME[m.piece]} out of attack`);
-  const rescued = piecesOf(before, me).filter((p) => p.type !== 'k' && p.square !== m.from && before.attackers(p.square, enemy).length
+  const rescued = piecesOf(before, me).filter((p) => p.type !== 'k' && p.square !== m.from && before.attackers(p.square, enemy).length && after.attackers(p.square, enemy).length
     && !before.attackers(p.square, me).length && after.attackers(p.square, me).includes(m.to));
   if (rescued.length) facts.push(`defends the ${the(rescued[0], rescued[0].square)}, which was attacked and unprotected`);
   if ('nb'.includes(m.piece) && HOME[me].includes(m.from) && phase <= 15) facts.push(`develops the ${NAME[m.piece]}`);
@@ -173,7 +242,8 @@ export function describeMove(fen, uci) {
     const centre = (sq) => Math.abs(sq.charCodeAt(0) - 100.5) + Math.abs(Number(sq[1]) - 4.5);
     if (centre(m.to) < centre(m.from)) facts.push('brings the king towards the centre, where it becomes a fighting piece');
   }
-  if (!facts.length) facts.push(m.piece === 'p' ? `pushes the pawn to ${m.to}` : `improves the ${NAME[m.piece]} (${m.from} → ${m.to})`);
+  if (facts.length < 2 && !m.captured && !m.san.startsWith('O-O')) facts.push(...quietFacts(before, after, m));
+  if (!facts.length) facts.push(m.piece === 'p' ? `pushes the pawn to ${m.to}` : `moves the ${NAME[m.piece]} from ${m.from} to ${m.to}`);
   return facts;
 }
 const sentence = (facts) => { const s = list(facts.slice(0, 3)); return s[0].toUpperCase() + s.slice(1) + '.'; };
@@ -211,13 +281,13 @@ export function explain(e) {
       points.push(`${replyVerb} ${reply.san}, and it is checkmate: your king has no escape square, the checking piece cannot be captured and nothing can block.`);
       const guards = afterReply.attackers(reply.to, enemy).filter((s) => s !== reply.to).map((s) => the(afterReply.get(s), s));
       if (reply.captured && guards.length) points.push(`Your king cannot take on ${reply.to} because the ${list(guards)} protects that square.`);
-    } else points.push(`After ${played.san} the engine finds a forced mate: ${replyLine}. Every one of your replies is answered by another check or mating threat.`);
+    } else points.push(`After ${played.san} the engine finds a forced mate: ${replyLine}. Whatever you reply, the mate cannot be stopped.`);
     points.push(`${best.san} was needed. ${sentence(bestFacts)}`);
   } else if (isMate(e.vb) && e.vb > 0 && !(isMate(e.va) && e.va > 0 && mateIn(e.va) <= mateIn(e.vb))) {
     const n = mateIn(e.vb);
     motif = 'mate-missed';
     title = n === 1 ? 'You had checkmate in one' : `You had a forced mate in ${n}`;
-    points.push(n === 1 ? `${best.san} is checkmate on the spot.` : `The mating line is ${bestLine}. Each move is a check or leaves only one defence, so your opponent never gets time to organise.`);
+    points.push(n === 1 ? `${best.san} is checkmate on the spot.` : `The mating line is ${bestLine}. No defence stops it.`);
     if (e.va > 300) points.push(`${played.san} still keeps a winning position (${formatScore(e.va)}), but a forced mate ends the game without giving any counter-chances.`);
   } else if (gainPlayed <= -1 && swing >= 1 && reply) {
     const lost = -gainPlayed;
@@ -226,8 +296,8 @@ export function explain(e) {
       const defenders = afterPlayed.attackers(played.to, me).length;
       title = `Your ${NAME[played.piece]} can simply be taken on ${played.to}`;
       points.push(defenders
-        ? `${played.san} puts the ${NAME[played.piece]} on a square covered by the ${the(start.get(reply.from), reply.from)}. It is defended, but ${reply.san} still wins material because the ${NAME[reply.piece]} is worth less than what it takes.`
-        : `${played.san} puts the ${NAME[played.piece]} on a square attacked by the ${the(start.get(reply.from) || afterPlayed.get(reply.from), reply.from)}, and nothing of yours defends it. ${reply.san} wins it for free.`);
+        ? `${played.san} puts the ${NAME[played.piece]} on a square covered by the ${the(start.get(reply.from), reply.from)}. It is defended, but ${reply.san} still wins material${VALUE[reply.piece] < VALUE[played.piece] ? ` because the ${NAME[reply.piece]} is worth less than what it takes` : ' once the exchanges are counted out'}.`
+        : `${played.san} puts the ${NAME[played.piece]} on a square attacked by the ${the(start.get(reply.from) || afterPlayed.get(reply.from), reply.from)}, and nothing of yours defends it. ${reply.san} wins it${played.captured ? `, and the ${NAME[played.captured]} you took is not enough in return` : ' for free'}.`);
     } else if (reply.captured) {
       const victim = { type: reply.captured };
       const wasAttacked = start.attackers(reply.to, enemy).includes(reply.from);

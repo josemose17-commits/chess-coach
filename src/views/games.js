@@ -6,9 +6,11 @@ import { Board } from '../board.js';
 import { parseGames, playerColor, analyseGame, gameRecord, buildProfile, winChance, pov, formatScore, numbered, lineSan, CLASSES } from '../analysis.js';
 import { explain, MOTIFS } from '../coach.js';
 import { storyHtml } from '../session.js';
+import { showLesson, clearLesson } from '../lesson-view.js';
+import { commonThreads } from '../lesson.js';
 
 let root, board, profile = null, running = false, stopFlag = false;
-let review = null; // {record, ply, variation:{fen, ucis, at, label}|null}
+let review = null; // {record, fens, moves, ply}
 let filters = { motif: '', phase: '', cls: '' }, shown = 25;
 
 const pct = (n) => Math.round(n * 100) + '%';
@@ -47,6 +49,7 @@ export function init(el) {
         <div id="rGraph"></div>
         <div id="rMoves" class="movechips"></div>
         <div id="rCoach" class="feedback"></div>
+        <div id="rLesson"></div>
       </div>
     </div>
   </section>
@@ -56,7 +59,7 @@ export function init(el) {
   $('#importForm').onsubmit = (e) => { e.preventDefault(); importChessCom(); };
   $('#analysePgn').onclick = () => runAnalysis(parseGames($('#pgn').value), $('#pgnName').value);
   $('#stop').onclick = () => { stopFlag = true; engine.stop(); };
-  $('#rClose').onclick = () => { review = null; $('#reviewBox').hidden = true; };
+  $('#rClose').onclick = () => { review = null; clearLesson($('#rLesson')); $('#reviewBox').hidden = true; };
   $('#reviewBox').onclick = onReviewClick;
   $('#report').onclick = onReportClick;
   $('#report').onchange = (e) => {
@@ -95,7 +98,7 @@ async function importChessCom() {
       found.push(...games.filter((g) => g.rules === 'chess' && g.pgn && (!timeClass || g.time_class === timeClass) && (!ratedOnly || g.rated)));
       if (found.length >= want) break;
     }
-  } catch (e) { return status(e.message === 'Failed to fetch' ? 'Could not reach Chess.com. Check your connection and try again.' : e.message); }
+  } catch (e) { return status(e.message === 'Failed to fetch' ? 'Could not reach Chess.com: either your connection dropped or Chess.com refused the request. Wait a minute and try again, or download your games from Chess.com and use “Or paste PGN instead” below.' : e.message); }
   if (!found.length) return status('No finished standard games found for that username and time control.');
   found = found.sort((a, b) => b.end_time - a.end_time).slice(0, want);
   store.username = name; save();
@@ -157,7 +160,7 @@ function refresh() {
 function weaknessCards() {
   const { motifs, phases, openings, time, conversion, total } = profile;
   const cards = motifs.slice(0, 4).map((g) => ({
-    title: MOTIFS[g.motif].label, habit: MOTIFS[g.motif].habit, examples: g.examples.slice(0, 3), train: MOTIFS[g.motif].train, motif: g.motif,
+    title: MOTIFS[g.motif].label, why: MOTIFS[g.motif].why, common: commonThreads(g.examples), habit: MOTIFS[g.motif].habit, examples: g.examples.slice(0, 3), train: MOTIFS[g.motif].train, motif: g.motif,
     evidence: `${g.count} serious mistake${g.count === 1 ? '' : 's'} of this kind in ${g.games} of your ${total.games} games, costing about ${Math.round(g.loss / total.games)}% of your winning chances per game.`,
   }));
   const extra = [];
@@ -166,17 +169,21 @@ function weaknessCards() {
   if (worst && allErrors >= 4 && worst.rate >= 1.3 * (100 * allErrors / allMoves)) {
     extra.push({ title: `Your ${worst.name.toLowerCase()} is where games slip`, train: worst.name === 'Opening' ? 'openings' : worst.name === 'Endgame' ? 'endgame' : 'middlegame', phase: worst.name,
       evidence: `${worst.rate.toFixed(1)} serious mistakes per 100 moves in the ${worst.name.toLowerCase()}, against ${(100 * allErrors / allMoves).toFixed(1)} across all phases.`,
+      why: worst.name === 'Opening' ? 'A bad start means defending for the rest of the game, usually with less time and fewer good moves.' : worst.name === 'Endgame' ? 'The endgame is where the result is settled: there are few pieces left, so an error can rarely be repaired.' : 'The middlegame has the most pieces in contact, so one unchecked move can undo a good opening and never let you reach a good endgame.',
       habit: worst.name === 'Opening' ? 'Pick one opening per colour and drill it until the first ten moves are automatic.' : worst.name === 'Endgame' ? 'Work through the endgame lessons: most endgame errors are missing technique, not missing talent.' : 'Slow down when the position gets tense: list checks, captures and threats for both sides before each move.' });
   }
   const bad = openings.filter((o) => o.games >= 3 && o.score <= 0.35).sort((a, b) => a.score - b.score)[0];
   if (bad) extra.push({ title: `${bad.name} as ${bad.color === 'w' ? 'White' : 'Black'} is costing you points`, train: 'openings',
     evidence: `You scored ${bad.win} win${bad.win === 1 ? '' : 's'}, ${bad.draw} draw${bad.draw === 1 ? '' : 's'} and ${bad.loss} loss${bad.loss === 1 ? '' : 'es'} in ${bad.games} games, and stand at ${formatScore(Math.round(bad.eval))} on average after 12 moves.`,
+      why: bad.eval < -50 ? 'You start these games from behind, so you need your opponent to go wrong just to get back to level.' : 'You come out of the opening with a playable position, so the points are being lost in the type of middlegame it leads to.',
     habit: bad.eval < -50 ? 'You are already worse out of the opening. Learn the main line and its ideas in the opening trainer, or switch to a simpler system.' : 'The opening itself is fine: review these games for what goes wrong in the middlegame that follows.' });
   if (time.errors >= 5 && time.rushed / time.errors >= 0.35) extra.push({ title: 'Mistakes pile up when you are low on time', train: 'middlegame',
     evidence: `${time.rushed} of your ${time.errors} serious mistakes came with under 10% of your clock left${time.lostOnTime ? `, and you lost ${time.lostOnTime} game${time.lostOnTime === 1 ? '' : 's'} on time` : ''}.`,
+      why: 'With seconds left you play the first move you see. Mistakes made that way are not gaps in knowledge, so study alone will not remove them; time management will.',
     habit: 'Spend less on routine opening moves and keep a reserve for the critical moments. In time trouble, only check: is my move safe?' });
   if (conversion.thrown.length >= 2 && conversion.thrown.length / conversion.winning >= 0.25) extra.push({ title: 'Winning positions are slipping away', train: 'endgame',
     evidence: `You reached a clearly winning position (+3 or more) in ${conversion.winning} games and did not win ${conversion.thrown.length} of them.`,
+      why: 'These are points you had already earned. Turning won positions into wins raises your results without needing any better openings or tactics.',
     habit: 'When ahead: trade pieces, not pawns; keep your king safe; and ask what your opponent’s only counter-chance is before each move.' });
   cards.splice(2, 0, ...extra);
   return cards.slice(0, 6);
@@ -204,9 +211,9 @@ function renderReport() {
   </section>
   <section class="panel"><h2>Your biggest weaknesses</h2>
     ${cards.length ? `<ol class="weaknesses">${cards.map((c, i) => `<li>
-      <h3>${esc(c.title)}</h3><p>${esc(c.evidence)}</p><p class="habit"><b>What to do:</b> ${esc(c.habit)}</p>
+      <h3>${esc(c.title)}</h3><p>${esc(c.evidence)}</p>${c.why ? `<p><b>Why it costs you:</b> ${esc(c.why)}</p>` : ''}${c.common?.length ? `<p class="tight"><b>What these have in common:</b></p><ul>${c.common.map((t) => `<li>${esc(t)}</li>`).join('')}</ul>` : ''}<p class="habit"><b>What to do:</b> ${esc(c.habit)}</p>
       ${(c.examples || []).map((e) => `<button type="button" class="example" data-game="${esc(e.gameId)}" data-ply="${e.ply}"><span class="badge ${e.cls}">${CLASSES[e.cls]}</span> ${esc(e.label)}, move ${Math.floor(e.ply / 2) + 1}: ${esc(e.story.title)}</button>`).join('')}
-      <div class="row"><button type="button" class="primary" data-train="${c.train}" data-motif="${c.motif || ''}" data-phase="${c.phase || ''}">Train this</button>${c.motif ? `<button type="button" data-show-motif="${c.motif}">See all ${profile.motifs.find((m) => m.motif === c.motif).count} examples</button>` : ''}</div>
+      <div class="row"><button type="button" class="primary" data-train="${c.train}" data-motif="${c.motif || ''}" data-phase="${c.phase || ''}">Train this at full difficulty</button>${c.motif ? `<button type="button" data-show-motif="${c.motif}">See all ${profile.motifs.find((m) => m.motif === c.motif).count} examples</button>` : ''}</div>
     </li>`).join('')}</ol>` : '<p>No serious mistakes found in these games. Analyse more games or use the deeper setting for a fuller picture.</p>'}
   </section>
   <section class="panel two">
@@ -290,7 +297,7 @@ function openReview(gameId, ply) {
   const chess = new Chess();
   const fens = [chess.fen()], moves = [];
   for (const san of record.sans) { moves.push(chess.move(san)); fens.push(chess.fen()); }
-  review = { record, fens, moves, ply, variation: null };
+  review = { record, fens, moves, ply };
   $('#reviewBox').hidden = false;
   board.set({ orientation: record.color });
   $('#rTitle').textContent = `${record.white} – ${record.black}`;
@@ -312,33 +319,28 @@ function graph() {
 }
 
 function renderReview() {
-  const { record, fens, moves, ply, variation } = review;
+  const { record, fens, moves, ply } = review;
   const event = record.events.find((e) => e.ply === ply);
   const story = event ? explain(event) : null;
-  if (variation) {
-    const chess = new Chess(variation.fen);
-    let last = null;
-    for (const uci of variation.ucis.slice(0, variation.at)) last = chess.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] });
-    board.set({ fen: chess.fen(), lastMove: last ? [last.from, last.to] : null, arrows: [] });
-  } else {
+  const place = () => {
     const last = moves[ply - 1];
     board.set({ fen: fens[ply], lastMove: last ? [last.from, last.to] : null, arrows: story?.valid ? story.arrows : [] });
-  }
+  };
+  place();
   $('#rGraph').innerHTML = graph();
   const byPly = Object.fromEntries(record.events.map((e) => [e.ply, e.cls]));
-  $('#rMoves').innerHTML = moves.map((m, i) => `${i % 2 === 0 ? `<span class="num">${i / 2 + 1}.</span>` : ''}<button type="button" data-goto="${byPly[i] ? i : i + 1}" class="${byPly[i] || ''} ${(byPly[i] ? i : i + 1) === ply && !variation ? 'on' : ''}">${esc(m.san)}</button>`).join('');
+  $('#rMoves').innerHTML = moves.map((m, i) => `${i % 2 === 0 ? `<span class="num">${i / 2 + 1}.</span>` : ''}<button type="button" data-goto="${byPly[i] ? i : i + 1}" class="${byPly[i] || ''} ${(byPly[i] ? i : i + 1) === ply ? 'on' : ''}">${esc(m.san)}</button>`).join('');
   $('#rMoves .on')?.scrollIntoView({ block: 'nearest' });
   const coach = $('#rCoach');
   const evalText = `Engine evaluation for you: ${formatScore(pov(record.evals[ply], record.color))}`;
   if (story?.valid) {
-    const chips = (label, fen, ucis, key) => ucis.length ? `<p class="line"><span class="muted">${label}</span> ${lineSan(fen, ucis).map((san, i) => `<button type="button" data-var="${key}" data-at="${i + 1}" class="${variation?.key === key && variation.at === i + 1 ? 'on' : ''}">${esc(san)}</button>`).join('')}</p>` : '';
     coach.className = 'feedback bad';
     coach.innerHTML = `<p class="tag">${CLASSES[event.cls]} · move ${Math.floor(ply / 2) + 1} · you played ${esc(story.playedSan)}</p>${storyHtml(story)}
-      ${chips('Better:', event.fen, story.bestUcis, 'best')}
-      ${chips(`After ${story.playedSan}:`, story.afterPlayed, story.replyUcis, 'reply')}
-      <p class="muted">Click a move to see it on the board. Red arrow: your move. Green arrow: the better one.</p>
-      <div class="row">${variation ? '<button type="button" data-var="">Back to the game</button>' : ''}<button type="button" class="primary" data-practice="1">Practise this position</button></div>`;
+      <p class="muted">Red arrow: your move. Green arrow: the better one.</p>
+      <div class="row"><button type="button" class="primary" data-practice="1">Practise this position</button></div>`;
+    showLesson($('#rLesson'), { board, fen: event.fen, played: event.uci, last: moves[ply - 1]?.san, expected: event.best, onBack: place });
   } else {
+    clearLesson($('#rLesson'));
     coach.className = 'feedback';
     const next = moves[ply];
     coach.innerHTML = `<p>${ply === 0 ? 'Start of the game. ' : ''}${next ? `${next.color === record.color ? 'You' : 'Your opponent'} played ${esc(next.san)} next.` : 'End of the game.'}</p><p class="muted">${evalText}. Flagged moves are coloured in the move list; press “Next mistake” to jump between them.</p>`;
@@ -346,7 +348,6 @@ function renderReview() {
 }
 
 function step(d) {
-  review.variation = null;
   review.ply = Math.max(0, Math.min(review.moves.length, review.ply + d));
   renderReview();
 }
@@ -361,19 +362,10 @@ function onReviewClick(e) {
     if (nav === 'mistake') {
       const next = record.events.filter((ev) => ev.cls !== 'inaccuracy').map((ev) => ev.ply).sort((a, b) => a - b);
       review.ply = next.find((p) => p > review.ply) ?? next[0] ?? review.ply;
-      review.variation = null;
       return renderReview();
     }
     return step(nav === 'start' ? -999 : nav === 'end' ? 999 : nav === 'prev' ? -1 : 1);
   }
-  if (t.dataset.goto) { review.ply = Number(t.dataset.goto); review.variation = null; return renderReview(); }
-  if (t.dataset.var !== undefined) {
-    const event = record.events.find((ev) => ev.ply === review.ply);
-    const story = explain(event);
-    review.variation = !t.dataset.var ? null : t.dataset.var === 'best'
-      ? { key: 'best', fen: event.fen, ucis: story.bestUcis, at: Number(t.dataset.at) }
-      : { key: 'reply', fen: story.afterPlayed, ucis: story.replyUcis, at: Number(t.dataset.at) };
-    return renderReview();
-  }
+  if (t.dataset.goto) { review.ply = Number(t.dataset.goto); return renderReview(); }
   if (t.dataset.practice) return go('train', { tab: 'tactics', gameId: record.id, ply: review.ply });
 }

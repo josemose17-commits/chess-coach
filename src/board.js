@@ -18,6 +18,7 @@ export function loadPieces() {
 
 export class Board {
   constructor(el, { onMove } = {}) {
+    this.uid = 'arrow' + Math.random().toString(36).slice(2, 8); // arrowheads need ids that are unique per board
     this.el = el;
     this.onMove = onMove;
     this.state = { fen: new Chess().fen(), orientation: 'w', movable: null, lastMove: null, arrows: [] };
@@ -73,9 +74,9 @@ export class Board {
       const [x1, y1] = this.centre(a.from), [x2, y2] = this.centre(a.to);
       const len = Math.hypot(x2 - x1, y2 - y1) || 1;
       const ex = x2 - ((x2 - x1) / len) * 0.3, ey = y2 - ((y2 - y1) / len) * 0.3;
-      return `<line x1="${x1}" y1="${y1}" x2="${ex}" y2="${ey}" stroke="${ARROW[a.kind] || ARROW.hint}" marker-end="url(#head-${a.kind})"/>`;
+      return `<line x1="${x1}" y1="${y1}" x2="${ex}" y2="${ey}" stroke="${ARROW[a.kind] || ARROW.hint}" marker-end="url(#${this.uid}-${a.kind})"/>`;
     }).join('');
-    const heads = Object.entries(ARROW).map(([k, c]) => `<marker id="head-${k}" viewBox="0 0 4 4" refX="1.6" refY="2" markerWidth="2.6" markerHeight="2.6" orient="auto"><path d="M0 0 4 2 0 4z" fill="${c}"/></marker>`).join('');
+    const heads = Object.entries(ARROW).map(([k, c]) => `<marker id="${this.uid}-${k}" viewBox="0 0 4 4" refX="1.6" refY="2" markerWidth="2.6" markerHeight="2.6" orient="auto"><path d="M0 0 4 2 0 4z" fill="${c}"/></marker>`).join('');
     this.el.setAttribute('role', 'grid');
     this.el.innerHTML = cells.join('') + `<svg class="arrows" viewBox="0 0 8 8" aria-hidden="true"><defs>${heads}</defs>${lines}</svg>`;
   }

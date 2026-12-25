@@ -65,7 +65,7 @@ export class Engine {
       this.worker.postMessage('setoption name UCI_LimitStrength value false');
       this.worker.postMessage('setoption name MultiPV value ' + multipv);
       this.worker.postMessage('position fen ' + fen);
-      await this.until(movetime ? `go movetime ${movetime}` : `go depth ${depth}`, (line) => {
+      await this.until(`go depth ${depth}${movetime ? ` movetime ${movetime}` : ''}`, (line) => {
         const info = parseInfo(line);
         if (info) lines.set(info.multipv, info);
         return line.startsWith('bestmove');

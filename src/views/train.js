@@ -1,12 +1,14 @@
 // "Train": openings, tactics and middlegames, endgames, and any position you like.
 import { Chess } from 'chess.js';
-import { $, esc, store, save, judge, tabs, route, go } from '../core.js';
+import { $, esc, engine, store, save, judge, tabs, route, go } from '../core.js';
 import { Board } from '../board.js';
 import { PlaySession, sessionMarkup, storyHtml, posKey } from '../session.js';
 import { OPENINGS, openingById } from '../data/openings.js';
 import { ENDGAMES } from '../data/endgames.js';
 import { explain, MOTIFS, describeMove } from '../coach.js';
-import { lineSan, numbered, CLASSES, formatScore, pov } from '../analysis.js';
+import { lineSan, numbered, CLASSES, formatScore, pov, uciMove, whiteValue, winChance } from '../analysis.js';
+import { refute } from '../lesson.js';
+import { showLesson } from '../lesson-view.js';
 
 let root, board, session = null, selectTab, current = 'openings';
 const LEVELS = [[1320, 'Beginner (about 1300)'], [1600, 'Club player (about 1600)'], [1900, 'Strong club (about 1900)'], [2300, 'Master (about 2300)'], [0, 'Full strength']];
@@ -37,9 +39,9 @@ export function init(el) {
   route('train-open', (arg = {}) => {
     const tab = { openings: 'openings', endgame: 'endgame', tactics: 'middle', middlegame: 'middle' }[arg.tab] || 'openings';
     selectTab(tab);
-    if (tab === 'middle') startDeck(arg);
-    if (tab === 'endgame' && arg.phase) startDeck({ phase: 'Endgame' });
-    if (tab === 'openings' && arg.phase) startDeck({ phase: 'Opening' });
+    // Anything opened from the weakness report runs at full difficulty.
+    if (tab === 'middle' || arg.motif || arg.phase) startDeck(arg);
+    else if (tab === 'openings') $('#oLevel').value = '0';
   });
   selectTab('openings');
 }
@@ -118,12 +120,13 @@ const SETUP = {
   middle() {
     $('#tSetup').innerHTML = `<h2>Tactics and middlegame</h2>
       <div class="modes">
-        <div><h3>Fix my mistakes</h3><p class="muted">Positions from your own games where you went wrong. Find the better move.</p>
+        <div><h3>Fix my mistakes</h3><p class="muted">Positions from your own games where you went wrong, at full difficulty: no hints, no near-misses, and you play the line out against the engine’s best replies. Positions you miss come back.</p>
           <div class="grid2"><label>Type<select id="dMotif"><option value="">All types</option>${Object.entries(MOTIFS).map(([k, m]) => `<option value="${k}">${esc(m.label)}</option>`).join('')}</select></label>
           <label>Phase<select id="dPhase"><option value="">All phases</option><option>Opening</option><option>Middlegame</option><option>Endgame</option></select></label></div>
           <button type="button" class="primary" id="dStart">Start (${myMistakes().length} positions)</button></div>
-        <div><h3>Themed puzzles</h3><p class="muted">Fresh puzzles from the Lichess puzzle database, by theme.</p>
-          <label>Theme<select id="pTheme">${THEMES.map(([v, n]) => `<option value="${v}">${n}</option>`).join('')}</select></label>
+        <div><h3>Themed puzzles</h3><p class="muted">Puzzles from the Lichess database, by theme. “Hardest” gives you the toughest ones first.</p>
+          <div class="grid2"><label>Theme<select id="pTheme">${THEMES.map(([v, n]) => `<option value="${v}">${n}</option>`).join('')}</select></label>
+          <label>Difficulty<select id="pLevel"><option value="hardest">Hardest</option><option value="harder">Harder</option><option value="normal">Normal</option><option value="easier">Easier</option></select></label></div>
           <button type="button" class="primary" id="pStart">Get a puzzle</button></div>
         <div><h3>Play out a middlegame</h3><p class="muted">Start from the position a main-line opening leads to and play it against the engine with coaching.</p>
           <label>Starting position<select id="mPick">${grouped(OPENINGS, (o) => o.id, (o) => o.name)}</select></label>
@@ -131,7 +134,7 @@ const SETUP = {
           <button type="button" class="primary" id="mStart">Play</button></div>
       </div>`;
     $('#dStart').onclick = () => startDeck({ motif: $('#dMotif').value, phase: $('#dPhase').value });
-    $('#pStart').onclick = () => lichessPuzzle($('#pTheme').value);
+    $('#pStart').onclick = () => lichessPuzzle($('#pTheme').value, $('#pLevel').value);
     $('#mStart').onclick = () => { const o = openingById($('#mPick').value); play({ fen: o.fen, userColor: $('#mSide').value, elo: Number($('#mLevel').value) }); };
   },
   endgame() {
@@ -253,7 +256,13 @@ function walk(o) {
   render();
 }
 
-// ---- Puzzles: your own mistakes, or Lichess puzzles --------------------
+// ---- Your own mistakes, at full difficulty -----------------------------
+// No hints and no clue what kind of position it is; near-misses do not count; the line has to be
+// played on against the engine's best replies; and a failed position comes back a few turns later.
+const MOTIF_THEME = { 'mate-allowed': 'defensiveMove', 'mate-missed': 'mate', 'hung-piece': 'hangingPiece', 'missed-capture': 'hangingPiece', 'tactic-allowed': 'defensiveMove',
+  'tactic-missed': 'fork', 'opening-principle': 'opening', 'king-safety': 'kingsideAttack', 'endgame-technique': 'endgame', positional: 'quietMove' };
+const EXAM_DEPTH = 16, MAX_MOVES = 3;
+
 function startDeck({ motif = '', phase = '', gameId, ply } = {}) {
   stop();
   const key = (e) => `${e.gameId}#${e.ply}`;
@@ -266,58 +275,108 @@ function startDeck({ motif = '', phase = '', gameId, ply } = {}) {
     $('#tPanel').innerHTML = `<div class="feedback"><p>${store.games.length ? 'No positions match those filters.' : 'Analyse your games first (My games tab). Every mistake you made becomes a training position here.'}</p></div>`;
     return;
   }
-  let i = 0, state = 'try', tries = 0;
+  const size = deck.length;
+  let i = 0, state = 'try', clean = true, found = 0, fen = '', chess = null;
   const token = Symbol();
   focus(true);
   session = { token };
-  const show = (html = '') => {
-    const e = deck[i];
-    $('#tPanel').innerHTML = `<p class="tag">Position ${i + 1} of ${deck.length} · ${esc(MOTIFS[e.story.motif].label)}${solved[key(e)] ? ' · solved before' : ''}</p>
-      <div class="status">Against ${esc(e.opp)}, move ${Math.floor(e.ply / 2) + 1}. You played <b>${esc(e.story.playedSan)}</b> (${CLASSES[e.cls].toLowerCase()}). Find a better move for ${e.color === 'w' ? 'White' : 'Black'}.</div>
-      ${html}<div class="row">${state === 'try' ? '<button type="button" data-p="answer">Show the answer</button>' : ''}<button type="button" class="${state === 'try' ? '' : 'primary'}" data-p="next">${state === 'try' ? 'Skip' : 'Next position'}</button><button type="button" data-p="game">Open in game review</button></div>`;
+  const same = (e) => session?.token === token && deck[i] === e;
+  const side = (e) => (e.color === 'w' ? 'White' : 'Black');
+  const show = (html = '', task = '') => {
+    const e = deck[i], done = state === 'done';
+    $('#tPanel').innerHTML = `<p class="tag">Full difficulty · position ${i + 1} · ${size} in this set${e.again ? ' · second chance' : ''}</p>
+      <div class="status">${done ? `From your game against ${esc(e.opp)}, move ${Math.floor(e.ply / 2) + 1}, where you played ${esc(e.story.playedSan)}.` : esc(task || `${side(e)} to move. Find the strongest move.`)}</div>
+      ${html}<div class="row">${done
+        ? `<button type="button" class="primary" data-p="next">Next position</button><button type="button" data-p="playout">Play it out against full-strength Stockfish</button><button type="button" data-p="harder">Hardest puzzles on this weakness</button><button type="button" data-p="game">Open in game review</button>`
+        : '<button type="button" data-p="answer">Give up and explain</button><button type="button" data-p="next">Skip</button>'}</div><div id="dLesson"></div>`;
   };
-  const reveal = (heading, tone) => {
+  const finish = (heading, tone) => {
     const e = deck[i];
     state = 'done';
-    board.set({ fen: e.fen, movable: null, lastMove: null, arrows: e.story.arrows });
-    show(`<div class="feedback ${tone}"><p class="tag">${heading}</p>${storyHtml(e.story)}<p class="muted">Better line: ${esc(e.story.bestLine)}</p></div>`);
+    if (tone === 'good' && clean) solved[key(e)] = (solved[key(e)] || 0) + 1;
+    else { solved[key(e)] = 0; if (!e.again) deck.splice(Math.min(i + 4, deck.length), 0, { ...e, again: true }); }
+    save();
+    const place = () => board.set({ fen: e.fen, movable: null, lastMove: null, arrows: e.story.arrows });
+    place();
+    show(`<div class="feedback ${tone}"><p class="tag">${esc(heading)}</p>${storyHtml(e.story)}${tone === 'good' && clean ? '' : '<p class="muted">This one will come back shortly, so you can try it again.</p>'}</div>`);
+    showLesson($('#dLesson'), { board, fen: e.fen, played: e.uci, last: store.games.find((g) => g.id === e.gameId)?.sans[e.ply - 1], expected: e.best, onBack: place });
   };
+  const ask = (html, task) => { state = 'try'; fen = chess.fen(); show(html, task); board.set({ fen, movable: deck[i].color, arrows: [] }); };
   const load = () => {
     const e = deck[i];
-    state = 'try'; tries = 0;
-    board.set({ fen: e.fen, orientation: e.color, movable: e.color, lastMove: null, arrows: [] });
-    show();
+    clean = true; found = 0;
+    chess = new Chess(e.fen);
+    board.set({ orientation: e.color, lastMove: null });
+    ask();
   };
   board.onMove = async (m) => {
     const e = deck[i];
     if (state !== 'try') return;
     state = 'busy';
-    const chess = new Chess(e.fen);
     const move = chess.move({ from: m.from, to: m.to, promotion: m.promotion });
-    board.set({ fen: chess.fen(), lastMove: [m.from, m.to], movable: null });
-    let ok = move.lan === e.best, j = null;
-    if (!ok) { j = await judge(e.fen, move.lan, 12); ok = j.loss < 5 && j.cls !== 'missed'; }
-    if (session?.token !== token || deck[i] !== e) return;
-    if (ok) {
-      solved[key(e)] = (solved[key(e)] || 0) + 1; save();
-      return reveal(move.lan === e.best ? `Correct: ${move.san}` : `${move.san} is good too. The engine’s first choice was ${e.story.bestSan}`, 'good');
+    board.set({ fen: chess.fen(), lastMove: [m.from, m.to], movable: null, arrows: [] });
+    show('<div class="feedback"><p>Checking against a deep search…</p></div>');
+    try {
+      const j = await judge(fen, move.lan, EXAM_DEPTH);
+      if (!same(e) || state !== 'busy') return;
+      if (j.loss >= 3 || j.cls === 'missed') {
+        clean = false;
+        chess.undo();
+        await new Promise((r) => setTimeout(r, 700));
+        if (!same(e) || state !== 'busy') return;
+        board.set({ lastMove: null });
+        return ask(`<div class="feedback bad"><p class="tag">${found === 0 && move.lan === e.uci ? 'That is what you played in the game' : `Not ${esc(move.san)}`}</p><p>${esc(refute(j))}</p></div>`);
+      }
+      found++;
+      const win = `Solved: ${found} strong move${found === 1 ? '' : 's'} in a row${clean ? '' : ', after a wrong try'}`;
+      if (chess.isGameOver() || found >= MAX_MOVES) return finish(win, 'good');
+      // The engine answers with its best move; go on only while there is still one move to find.
+      const [reply] = await engine.analyse(chess.fen(), { depth: 14 });
+      const r = uciMove(chess, reply.pv[0]);
+      if (chess.isGameOver()) return same(e) && state === 'busy' ? finish(win, 'good') : undefined;
+      const next = await engine.analyse(chess.fen(), { depth: 14, multipv: 2 });
+      if (!same(e) || state !== 'busy') return;
+      const turn = chess.turn(), chance = (l) => winChance(pov(whiteValue(l, turn), turn));
+      if (next.length < 2 || chance(next[0]) - chance(next[1]) < 8) return finish(win, 'good');
+      board.set({ lastMove: [r.from, r.to] });
+      ask(`<div class="feedback good"><p>${esc(move.san)} is right.</p></div>`, `${side(e) === 'White' ? 'Black' : 'White'} answers ${r.san}. Only one move keeps your advantage. Find it.`);
+    } catch (err) {
+      if (same(e)) { chess = new Chess(fen); ask(`<div class="feedback bad"><p>${esc(err.message)}</p></div>`); }
     }
-    tries++;
-    state = 'try';
-    const same = move.lan === e.uci;
-    show(`<div class="feedback bad"><p class="tag">${same ? 'That is what you played in the game' : `Not ${esc(move.san)}`}</p>${j.story ? `<p>${esc(j.story.points[0] || j.story.title)}</p>` : ''}<p class="muted">${tries >= 2 ? `Hint: look at your ${{ p: 'pawn', n: 'knight', b: 'bishop', r: 'rook', q: 'queen', k: 'king' }[new Chess(e.fen).get(e.best.slice(0, 2)).type]} on ${e.best.slice(0, 2)}.` : 'Try again.'}</p></div>`);
-    setTimeout(() => { if (session?.token === token && deck[i] === e && state === 'try') board.set({ fen: e.fen, movable: e.color, lastMove: null }); }, 900);
   };
   $('#tPanel').onclick = (ev) => {
-    const act = ev.target.closest('[data-p]')?.dataset.p;
-    if (act === 'answer') reveal(`The answer was ${deck[i].story.bestSan}`, 'ok');
+    const act = ev.target.closest('[data-p]')?.dataset.p, e = deck[i];
+    if (act === 'answer') { clean = false; finish('The explanation', 'ok'); }
     if (act === 'next') { i = (i + 1) % deck.length; load(); }
-    if (act === 'game') { go('view', 'games'); go('review', { gameId: deck[i].gameId, ply: deck[i].ply }); }
+    if (act === 'playout') play({ fen: e.fen, userColor: e.color, elo: 0, depth: EXAM_DEPTH });
+    if (act === 'harder') lichessPuzzle(MOTIF_THEME[e.story.motif] || 'mix', 'hardest');
+    if (act === 'game') { go('view', 'games'); go('review', { gameId: e.gameId, ply: e.ply }); }
   };
   load();
 }
 
-async function lichessPuzzle(theme) {
+// ---- Lichess puzzles, hardest first --------------------------------------
+const puzzleQueue = new Map();
+async function nextPuzzle(theme, difficulty) {
+  const id = theme + '|' + difficulty, seen = store.solved.puzzles ||= [];
+  let queue = puzzleQueue.get(id) || [];
+  if (!queue.length) {
+    const r = await fetch(`https://lichess.org/api/puzzle/batch/${encodeURIComponent(theme)}?difficulty=${difficulty}&nb=15`, { headers: { Accept: 'application/json' } });
+    if (!r.ok) throw Error('HTTP ' + r.status);
+    const all = (await r.json()).puzzles || [];
+    if (!all.length) throw Error('no puzzles');
+    const fresh = all.filter((p) => !seen.includes(p.puzzle.id));
+    queue = fresh.length ? fresh : all;
+    if (difficulty === 'hardest') queue.sort((a, b) => b.puzzle.rating - a.puzzle.rating);
+  }
+  const p = queue.shift();
+  puzzleQueue.set(id, queue);
+  store.solved.puzzles = [...seen, p.puzzle.id].slice(-400);
+  save();
+  return p;
+}
+
+async function lichessPuzzle(theme, difficulty = 'hardest') {
   stop();
   const token = Symbol();
   session = { token };
@@ -326,9 +385,7 @@ async function lichessPuzzle(theme) {
   panel.innerHTML = '<div class="status">Fetching a puzzle…</div>';
   let data;
   try {
-    const r = await fetch(`https://lichess.org/api/puzzle/next?angle=${encodeURIComponent(theme)}`, { headers: { Accept: 'application/json' } });
-    if (!r.ok) throw Error();
-    data = await r.json();
+    data = await nextPuzzle(theme, difficulty);
   } catch {
     if (session?.token === token) panel.innerHTML = '<div class="feedback bad"><p>Could not reach the Lichess puzzle service. Check your connection, or train on your own mistakes instead: they work offline.</p></div>';
     return;
@@ -339,17 +396,19 @@ async function lichessPuzzle(theme) {
   if (puzzle.fen) chess.load(puzzle.fen);
   else for (const san of game.pgn.split(' ').slice(0, puzzle.initialPly + 1)) chess.move(san);
   const me = chess.turn();
-  const start = chess.fen();
+  const start = chess.fen(), last = chess.history().at(-1);
   let step = 0, lastTry = '';
   const themes = puzzle.themes.map((t) => t.replace(/([A-Z0-9])/g, ' $1').toLowerCase()).join(', ');
   const render = (html = '', done = false) => {
     panel.innerHTML = `<p class="tag">Lichess puzzle · rated ${puzzle.rating}</p>
-      <div class="status">${done ? 'Solved.' : `Find the best move for ${me === 'w' ? 'White' : 'Black'}.`}</div>${html}
-      <div class="row"><button type="button" class="${done ? 'primary' : ''}" data-z="next">${done ? 'Next puzzle' : 'Skip'}</button>${done ? '' : '<button type="button" data-z="answer">Show the solution</button>'}<a class="button" href="https://lichess.org/training/${esc(puzzle.id)}" target="_blank" rel="noopener">Open on Lichess</a></div>`;
+      <div class="status">${done ? 'Here is why it works.' : `Find the best move for ${me === 'w' ? 'White' : 'Black'}.`}</div>${html}
+      <div class="row"><button type="button" class="${done ? 'primary' : ''}" data-z="next">${done ? 'Next puzzle' : 'Skip'}</button>${done ? '' : '<button type="button" data-z="answer">Show the solution</button>'}<a class="button" href="https://lichess.org/training/${esc(puzzle.id)}" target="_blank" rel="noopener">Open on Lichess</a></div><div id="zLesson"></div>`;
   };
   const finish = (heading) => {
-    board.set({ movable: null });
+    const place = () => board.set({ fen: start, movable: null, lastMove: null, arrows: [{ from: puzzle.solution[0].slice(0, 2), to: puzzle.solution[0].slice(2, 4), kind: 'good' }] });
+    place();
     render(`<div class="feedback good"><h4>${heading}</h4><p>Solution: ${esc(numbered(start, lineSan(start, puzzle.solution, 20)))}</p><p class="muted">Themes: ${esc(themes)}.</p></div>`, true);
+    showLesson($('#zLesson'), { board, fen: start, last, expected: puzzle.solution[0], onBack: place });
   };
   board.set({ fen: chess.fen(), orientation: me, movable: me, arrows: [], lastMove: puzzle.lastMove ? [puzzle.lastMove.slice(0, 2), puzzle.lastMove.slice(2, 4)] : null });
   board.onMove = async (m) => {
@@ -371,12 +430,12 @@ async function lichessPuzzle(theme) {
     const j = await judge(before, move.lan, 12).catch(() => null);
     if (session?.token !== token || chess.fen() !== before || lastTry !== move.san) return;
     board.set({ fen: before, movable: me, lastMove: null });
-    render(`<div class="feedback bad"><p class="tag">Not ${esc(move.san)}</p><p>${esc(j?.story ? (j.story.points.find((p) => !p.startsWith('Better was')) || j.story.title) : 'It is playable, but there is something stronger. Look for checks, captures and threats.')}</p><p class="muted">Try again.</p></div>`);
+    render(`<div class="feedback bad"><p class="tag">Not ${esc(move.san)}</p><p>${esc(j ? refute(j) : 'It is playable, but there is something stronger. Look for checks, captures and threats.')}</p><p class="muted">Try again.</p></div>`);
   };
   panel.onclick = (e) => {
     const act = e.target.closest('[data-z]')?.dataset.z;
-    if (act === 'next') lichessPuzzle(theme);
-    if (act === 'answer') { board.set({ fen: start, arrows: [{ from: puzzle.solution[0].slice(0, 2), to: puzzle.solution[0].slice(2, 4), kind: 'good' }] }); finish('The solution'); }
+    if (act === 'next') lichessPuzzle(theme, difficulty);
+    if (act === 'answer') finish('The solution');
   };
   render();
 }

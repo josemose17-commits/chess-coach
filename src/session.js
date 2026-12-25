@@ -3,6 +3,7 @@ import { Chess } from 'chess.js';
 import { engine, judge, esc, $ } from './core.js';
 import { bookMoves } from './data/openings.js';
 import { describeMove } from './coach.js';
+import { showLesson, clearLesson } from './lesson-view.js';
 import { formatScore, lineSan, numbered, whiteValue, pov } from './analysis.js';
 
 export const posKey = (fen) => fen.split(' ').slice(0, 4).join(' ');
@@ -16,6 +17,7 @@ export function storyHtml(story, extra = '') {
 export function sessionMarkup() {
   return `<div class="status" data-role="status" role="status" aria-live="polite"></div>
     <div class="feedback" data-role="feedback" hidden></div>
+    <div data-role="lesson"></div>
     <div class="movelist" data-role="moves"></div>
     <div class="row">
       <button type="button" data-act="hint">Hint</button>
@@ -63,6 +65,13 @@ export class PlaySession {
     box.hidden = !tone;
     box.className = 'feedback ' + (tone || '');
     box.innerHTML = html || '';
+    clearLesson(this.el('lesson'));
+  }
+  // The full explanation of the last move that was judged (or hinted at).
+  why() {
+    if (!this.asked) return;
+    const draw = () => this.draw(this.waiting ? this.arrows : []);
+    showLesson(this.el('lesson'), { board: this.board, ...this.asked, onBack: draw });
   }
   draw(arrows = []) {
     const last = this.chess.history({ verbose: true }).at(-1);
@@ -96,22 +105,25 @@ export class PlaySession {
     const bookLine = seen ? `<p class="muted">${mineHere ? `You played ${esc(move.san)} in ${mineHere.n} of your ${total} game${total === 1 ? '' : 's'} from this position.` : `In your games you ${total > 1 ? 'usually ' : ''}played ${esc(usual.san)} here (${usual.n} of ${total}).`}</p>`
       : book.length ? `<p>The main line here is <b>${esc(book.map((b) => b.san).join(' or '))}</b>${book[0].note ? ': ' + esc(book[0].note) : '.'}</p>` : '';
     if (book.length) this.leaveBook(false);
+    this.asked = { fen: before, played: move.lan, expected: j.best, last: this.chess.history().at(-2) };
+    this.arrows = j.story?.arrows || [];
+    const ask = `<div class="row"><button type="button" data-act="why">${j.same ? 'Why is this the best move?' : 'Explain in depth'}</button></div>`;
     if (this.chess.isCheckmate()) return this.finish(true, `${move.san} is checkmate.`);
     if (this.chess.isGameOver()) return this.finish(this.goal === 'draw' || !this.goal && j.vb < -100, this.chess.isStalemate() ? 'Stalemate: the game is drawn.' : 'The game is drawn.');
     const slip = this.goal === 'win' ? j.va < 150 && j.vb >= 150 : this.goal === 'draw' ? j.va < -250 && j.vb >= -250 : false;
     if (j.cls && j.cls !== 'inaccuracy' || slip) {
       const what = slip ? (this.goal === 'win' ? 'This lets the win slip' : 'This loses the draw') : j.cls === 'blunder' ? 'Blunder' : j.cls === 'missed' ? 'Missed win' : 'Mistake';
       this.say('bad', `<p class="tag">${what}</p>${storyHtml(j.story || { title: `${move.san} changes the result`, points: [`The engine’s move was ${lineSan(before, [j.best])[0]}.`], verdict: `Evaluation for you: ${formatScore(j.vb)} before, ${formatScore(j.va)} after.` }, bookLine)}
-        <div class="row"><button type="button" class="primary" data-act="back">Take it back and try again</button><button type="button" data-act="resume">Play on anyway</button></div>`);
+        <div class="row"><button type="button" class="primary" data-act="back">Take it back and try again</button><button type="button" data-act="resume">Play on anyway</button><button type="button" data-act="why">Explain in depth</button></div>`);
       this.draw(j.story?.arrows || []);
       this.status('Have another look at this position.');
       this.waiting = true;
       return;
     }
-    if (j.cls === 'inaccuracy') this.say('ok', `<p class="tag">Inaccuracy</p>${storyHtml(j.story, bookLine)}`);
-    else if (j.same) this.say('good', `<h4>${esc(move.san)} is the engine’s first choice</h4><p>${esc(cap(describeMove(before, move.lan).slice(0, 3).join(', ')))}.</p>${bookLine}`);
-    else if (j.va >= j.vb) this.say('good', `<h4>${esc(move.san)} is a strong move</h4><p>${esc(cap(describeMove(before, move.lan).slice(0, 3).join(', ')))}. Evaluation for you: ${formatScore(j.va)}.</p>${bookLine}`);
-    else this.say('good', `<h4>${esc(move.san)} is a good move</h4><p>The engine slightly prefers ${esc(lineSan(before, [j.best])[0])}, but the difference is small (${formatScore(j.va)} for you).</p>${bookLine}`);
+    if (j.cls === 'inaccuracy') this.say('ok', `<p class="tag">Inaccuracy</p>${storyHtml(j.story, bookLine)}${ask}`);
+    else if (j.same) this.say('good', `<h4>${esc(move.san)} is the engine’s first choice</h4><p>${esc(cap(describeMove(before, move.lan).slice(0, 3).join(', ')))}.</p>${bookLine}${ask}`);
+    else if (j.va >= j.vb) this.say('good', `<h4>${esc(move.san)} is a strong move</h4><p>${esc(cap(describeMove(before, move.lan).slice(0, 3).join(', ')))}. Evaluation for you: ${formatScore(j.va)}.</p>${bookLine}${ask}`);
+    else this.say('good', `<h4>${esc(move.san)} is a good move</h4><p>The engine slightly prefers ${esc(lineSan(before, [j.best])[0])}, but the difference is small (${formatScore(j.va)} for you).</p>${bookLine}${ask}`);
     if (this.goal && this.checkGoal(j, move)) return;
     return this.opponent();
   }
@@ -210,6 +222,8 @@ export class PlaySession {
       this.say('ok', `<h4>Hint</h4><p>Look at your ${NAMES[piece.type]} on ${uci.slice(0, 2)}. Press Hint again to see the move.</p>`);
     } else {
       this.say('ok', `<h4>Hint: ${esc(lineSan(fen, [uci])[0])}</h4><p>${esc(book?.note || cap(describeMove(fen, uci).slice(0, 3).join(', ')) + '.')}</p>`);
+      this.asked = { fen, played: null, expected: uci, last: this.chess.history().at(-1) };
+      this.el('feedback').insertAdjacentHTML('beforeend', '<div class="row"><button type="button" data-act="why">Why this move?</button></div>');
       this.draw([{ from: uci.slice(0, 2), to: uci.slice(2, 4), kind: 'hint' }]);
     }
   }
