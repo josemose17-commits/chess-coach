@@ -68,7 +68,7 @@ progress { flex: 1; height: 8px; accent-color: var(--accent); }
 .tiles strong { display: block; font: 500 28px Georgia, serif; font-variant-numeric: tabular-nums; }
 .tiles span { font-size: 12px; color: var(--muted); }
 .weaknesses { list-style: none; padding: 0; counter-reset: w; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 14px; }
-.weaknesses li { counter-increment: w; border: 1px solid var(--line); border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 2px; }
+.weaknesses > li { counter-increment: w; border: 1px solid var(--line); border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 2px; }
 .weaknesses h3::before { content: counter(w) ". "; color: var(--accent); }
 .habit { background: var(--soft); border-radius: 8px; padding: 10px 12px; }
 .example, .missed, .game { min-width: 0; overflow-wrap: anywhere; display: flex; gap: 10px; align-items: baseline; width: 100%; text-align: left; font-weight: 500; margin-top: 6px; }
@@ -163,3 +163,14 @@ td:nth-child(n+3), th:nth-child(n+3) { text-align: right; font-variant-numeric: 
   .gamerow { flex-direction: column; } .gamerow > [data-exclude] { align-self: flex-end; }
   .tiles { grid-template-columns: 1fr 1fr; } nav a { padding: 8px 10px; }
 }
+
+.lessonbox { border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin: 12px 0; }
+.lessonbox h4 { margin: 16px 0 6px; } .lessonbox > :last-child { margin-bottom: 0; }
+.steps { list-style: none; padding: 0; display: grid; gap: 6px; }
+.steps li { display: grid; grid-template-columns: 74px minmax(0, 1fr); gap: 10px; align-items: start; }
+.steps button { padding: 4px 6px; font-weight: 700; } .steps .on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.steps .who { font-size: 12px; font-weight: 700; color: var(--muted); margin-right: 2px; }
+.alt { border-top: 1px solid var(--line); padding: 8px 0; } .alt p { margin-bottom: 4px; }
+.badge.fine { background: var(--good-bg); color: var(--good); }
+.note { background: var(--good-bg); border-radius: 8px; padding: 10px 12px; }
+.tight { margin-bottom: 4px; }

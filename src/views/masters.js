@@ -6,6 +6,7 @@ import { MASTERS, GAMES } from '../data/masters.js';
 import { describeMove } from '../coach.js';
 import { formatScore, lineSan, winChance } from '../analysis.js';
 import { storyHtml } from '../session.js';
+import { showLesson } from '../lesson-view.js';
 
 let root, board, game = null, fens = [], moves = [], ply = 0, mode = 'study';
 let guess = null; // {score, max, busy, last}
@@ -71,7 +72,7 @@ function render(extra = '') {
   if (mode === 'study') {
     body = `<div class="feedback">${last ? `<h4>${esc(label(ply - 1))}</h4><p>${esc(note || cap(describeMove(fens[ply - 1], last.lan).slice(0, 3).join(', ')) + '.')}</p>` : `<p>${esc(game.intro)}</p>`}
       ${ply === moves.length ? `<p><b>${game.result === '1-0' ? 'White' : 'Black'} won.</b></p>` : ''}${extra}</div>
-      <div class="row">${last ? '<button type="button" data-act="why">What does the engine think?</button>' : ''}<button type="button" class="primary" data-act="guess">Guess ${esc(master.name.split(' ').at(-1))}’s moves</button></div>`;
+      <div class="row">${last ? '<button type="button" data-act="why">Why this move?</button>' : ''}<button type="button" class="primary" data-act="guess">Guess ${esc(master.name.split(' ').at(-1))}’s moves</button></div>`;
   } else {
     const done = ply >= moves.length;
     body = `<p class="tag">Guess the move · score ${guess.score} of ${guess.max}</p>
@@ -100,7 +101,10 @@ async function why() {
     : j.loss < 4 ? `The engine’s first choice is ${bestSan}, but it rates ${moves[i].san} as practically equal (${formatScore(j.va)}).`
     : `A modern engine prefers ${bestSan} (${formatScore(j.vb)}) to ${moves[i].san} (${formatScore(j.va)}). Great games are not perfect games: what matters is the idea, and the problems it set a human opponent.`;
   render(`<p class="muted">${esc(text)}</p>`);
-  if (!j.same && j.best) board.set({ arrows: [{ from: j.best.slice(0, 2), to: j.best.slice(2, 4), kind: 'hint' }] });
+  const place = () => board.set({ fen: fens[i + 1], lastMove: [moves[i].from, moves[i].to], movable: null, arrows: !j.same && j.best ? [{ from: j.best.slice(0, 2), to: j.best.slice(2, 4), kind: 'hint' }] : [] });
+  place();
+  $('#mSide .feedback').insertAdjacentHTML('afterend', '<div id="mLesson"></div>');
+  showLesson($('#mLesson'), { board, fen: fens[i], played: moves[i].lan, last: moves[i - 1]?.san, expected: j.best, onBack: place });
 }
 
 function startGuess() {
